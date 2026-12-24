@@ -1,0 +1,8 @@
+private/
+*.json
+*.sqlite*
+*.db*
+__pycache__/
+.env
+*.pem
+*.key

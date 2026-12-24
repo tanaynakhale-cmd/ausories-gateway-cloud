@@ -1,4 +1,4 @@
-"""V042 single-instance staging cloud: owner admin, scoped read-only clients, schema-1 telemetry."""
+"""V042 single-instance staging cloud: owner admin, scoped client configuration, schema-1 telemetry."""
 import contextlib
 import hashlib
 import hmac
@@ -14,6 +14,7 @@ from collections import defaultdict, deque
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+import remote_config as rc
 
 STATE = Path(os.environ.get('STATE_DIR', '/tmp/ausories_v030'))
 DEVICE = os.environ.get('DEVICE_ID', 'AUS-GW-001')
@@ -59,6 +60,7 @@ def init_db():
         c.execute('CREATE TABLE IF NOT EXISTS latest_v42(device TEXT PRIMARY KEY REFERENCES devices_v42(id),received REAL NOT NULL,payload TEXT NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS audit_v42(id INTEGER PRIMARY KEY AUTOINCREMENT,ts REAL NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,target TEXT NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS migration_v42(id INTEGER PRIMARY KEY CHECK(id=1))')
+        rc.init(c)
         # Existing owner identity remains in environment. Import legacy gateway and
         # operators once; old operators previously had access to exactly this device.
         c.execute('BEGIN IMMEDIATE')
@@ -193,13 +195,14 @@ def admin_mutation(c,s,path,d,record=None):
         if path.endswith('/rotate'):
             token=secrets.token_urlsafe(32)
             c.execute('UPDATE devices_v42 SET token_hash=? WHERE id=?',(hashlib.sha256(token.encode()).hexdigest(),i))
-            c.execute('DELETE FROM latest_v42 WHERE device=?',(i,)); audit(c,actor,'gateway token rotated',i)
+            c.execute('DELETE FROM latest_v42 WHERE device=?',(i,)); c.execute('DELETE FROM reported_v42 WHERE device=?',(i,)); c.execute('DELETE FROM desired_v42 WHERE device=?',(i,)); audit(c,actor,'gateway token rotated',i)
             return {'ok':True,'profile':{'device':i,'token':token}}
         if path.endswith('/active'):
             active=d.get('active')
             if type(active) is not bool: raise ValueError('Invalid status')
             c.execute('UPDATE devices_v42 SET active=? WHERE id=?',(int(active),i))
-            if not active: c.execute('DELETE FROM latest_v42 WHERE device=?',(i,))
+            if not active:
+                c.execute('DELETE FROM latest_v42 WHERE device=?',(i,)); c.execute('DELETE FROM reported_v42 WHERE device=?',(i,)); c.execute('DELETE FROM desired_v42 WHERE device=?',(i,))
             audit(c,actor,'gateway enabled' if active else 'gateway disabled',i)
         else:
             c.execute('UPDATE devices_v42 SET label=? WHERE id=?',(label_text(d.get('label')),i)); audit(c,actor,'gateway renamed',i)
@@ -272,23 +275,35 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK, db() as c:
             _,s=self.auth()
             if not s: result,code={'error':'Sign in'},401
-            elif self.path=='/api/session': result,code=dict(user=s['user'],role=s['role'],csrf=s['csrf'],version='V042',storage='persistent path confirmed by owner' if PERSISTENCE_CONFIRMED else 'temporary staging'),200
+            elif self.path=='/api/session': result,code=dict(user=s['user'],role=s['role'],csrf=s['csrf'],version='V042 Full',storage='persistent path confirmed by owner' if PERSISTENCE_CONFIRMED else 'temporary staging'),200
             elif self.path=='/api/devices': result,code={'devices':visible_devices(c,s)},200
             elif self.path.startswith('/api/latest/'):
                 data=latest(c,s,self.path.removeprefix('/api/latest/')); result,code=(data,200) if data is not None else ({'error':'Gateway not available'},404)
+            elif self.path.startswith('/api/settings/'):
+                i=self.path.removeprefix('/api/settings/')
+                result,code=(rc.read(c,i),200) if i in {x['id'] for x in visible_devices(c,s)} else ({'error':'Gateway not available'},404)
             elif self.path=='/api/users' and s['role']=='owner': result,code={'users':users(c)},200
             elif self.path=='/api/audit' and s['role']=='owner': result,code={'events':[dict(r) for r in c.execute('SELECT ts,actor,action,target FROM audit_v42 ORDER BY id DESC LIMIT 150')]},200
             else: result,code={'error':'Not found or forbidden'},403
         return self.send(result,code)
     def do_POST(self):
-        is_device=self.path=='/api/device/telemetry'
+        is_device=self.path in ('/api/device/telemetry','/api/device/sync')
         if (not is_device and self.headers.get('Origin')!=ORIGIN) or self.headers.get('Content-Type','').split(';')[0]!='application/json': return self.send({'error':'Request origin or type refused'},403)
         try:
             n=int(self.headers.get('Content-Length','0'))
-            if self.headers.get('Transfer-Encoding') or not 0<n<=4096: raise ValueError()
+            if self.headers.get('Transfer-Encoding') or not 0<n<=8192: raise ValueError()
             d=json.loads(self.rfile.read(n))
             if not isinstance(d,dict): raise ValueError()
         except (ValueError,UnicodeError,TimeoutError,RecursionError): return self.send({'error':'Invalid request'},400)
+        if self.path=='/api/device/sync':
+            try: report=rc.report_checked(d.pop('report',None))
+            except (ValueError,TypeError): return self.send({'error':'Settings report refused'},400)
+            with LOCK:
+                code=accept(d)
+                if code==204:
+                    with db() as c: result=rc.ingest(c,d['device'],report)
+            if code!=204: return self.send({'error':'Telemetry refused'},code)
+            return self.send(result,mime='text/plain; charset=ascii')
         if is_device:
             code=accept(d)
             if code==204:
@@ -306,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
             allowed=bool(s and hmac.compare_digest(self.headers.get('X-CSRF','').encode(),s['csrf'].encode()))
             admin=bool(allowed and s['role']=='owner')
         if not allowed: return self.send({'error':'Session/CSRF refused'},403)
-        if self.path!='/api/logout' and not admin: return self.send({'error':'Owner only'},403)
+        if self.path!='/api/logout' and not self.path.startswith('/api/settings/') and not admin: return self.send({'error':'Owner only'},403)
         record=None
         if self.path in ('/api/users/add','/api/users/reset'):
             try: validate_password(d.get('password'))
@@ -321,6 +336,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not s or not hmac.compare_digest(self.headers.get('X-CSRF','').encode(),s['csrf'].encode()): result,code,cookie={'error':'Session/CSRF refused'},403,None
                 elif self.path=='/api/logout':
                     SESSIONS.pop(token,None); result,code,cookie={'ok':True},200,'aus_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0'
+                elif self.path.startswith('/api/settings/'):
+                    i=self.path.removeprefix('/api/settings/')
+                    if i not in {x['id'] for x in visible_devices(c,s) if x['active']}:
+                        result,code,cookie={'error':'Gateway not available'},404,None
+                    else:
+                        rev=rc.queue(c,i,s['user'],s['role']=='owner',d)
+                        audit(c,s['user'],'settings queued',i+' '+rev)
+                        result,code,cookie={'ok':True,'revision':rev},200,None
                 elif s['role']!='owner': result,code,cookie={'error':'Owner only'},403,None
                 else: result,code,cookie=admin_mutation(c,s,self.path,d,record),200,None
         except (ValueError,sqlite3.IntegrityError) as e: return self.send({'error':str(e) if isinstance(e,ValueError) else 'Database conflict'},400)
@@ -328,5 +351,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     validate_env(); init_db()
-    print('Ausories V042 cloud ready. Single instance; no gateway configuration or SMS write routes.',flush=True)
+    print('Ausories V042 cloud ready. Single instance; versioned settings; no SMS send route.',flush=True)
     ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','10000'))),Handler).serve_forever()
